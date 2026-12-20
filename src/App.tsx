@@ -18,11 +18,13 @@ import { importAiAnalysis, previewAiAnalysisImport } from './lib/aiImport'
 import { extractVideoFrames } from './lib/videoFrames'
 import { parseSubtitle } from './lib/srt'
 import { extractEmbeddedSubtitles } from './lib/videoSubtitles'
-import { buildAiChatMessage, exportAiAnalysisPackage, exportProjectPackage, exportSegmentDeepDivePackage, importProjectPackage } from './lib/framePackage'
+import { buildAiChatMessage, estimateAiPackageSize, AI_PACKAGE_SIZE_WARN_BYTES, exportAiAnalysisPackage, exportProjectPackage, exportSegmentDeepDivePackage, importProjectPackage, isDataImage } from './lib/framePackage'
+import { buildPreSegments, preSegmentsToProjectSegments } from './lib/preSegment'
 import { buildContactSheets, buildDomesticAiChatMessage, exportDomesticAiPackage } from './lib/domesticAiPackage'
-import { buildDirectAiMessages, runDirectAiAnalysis } from './lib/directAi'
-import type { DirectAiConfig } from './lib/directAi'
+import { buildDirectAiWindows, runDirectAiAnalysisChunked } from './lib/directAi'
+import type { DirectAiConfig, DirectAiChunkProgress } from './lib/directAi'
 import { DirectAiModal } from './components/DirectAiModal'
+import { RhythmLibraryPanel } from './components/RhythmLibraryPanel'
 import { RELEASES_PAGE, checkForUpdate, dismissUpdate } from './lib/updateCheck'
 import { cleanSubtitles, fetchAutoSubtitle } from './lib/autoSubtitle'
 import { lastSubtitleEndSeconds, subtitleOverhangSeconds, trimSubtitlesToDuration } from './lib/subtitleGate'
@@ -43,7 +45,7 @@ import {
 import { useVideoPlayback } from './hooks/useVideoPlayback'
 import { toPng } from 'html-to-image'
 
-import type { ExtractProgress } from './lib/videoFrames'
+import type { ExtractOptions, ExtractProgress } from './lib/videoFrames'
 
 type Selection =
   | { kind: 'none' }
@@ -84,6 +86,23 @@ export default function App() {
   const [showWelcomeBack, setShowWelcomeBack] = useState<boolean>(false)
   // GitHub 上有更新的版本时提示一行,忽略过的版本不再提
   const [updateTag, setUpdateTag] = useState<string | null>(null)
+  // AI 分析包默认放画面速览拼图(每格带时间码),全量帧图作为可选勾选
+  const [aiPackageIncludeFullFrames, setAiPackageIncludeFullFrames] = useState<boolean>(false)
+  // 抽帧方式:默认固定 1 秒间隔;勾选后优先用 dev server 的 ffmpeg 场景检测拿切点再抽帧
+  const [useSceneDetection, setUseSceneDetection] = useState<boolean>(false)
+  // 抽帧间隔:预设 1/2/3 秒 + 自定义(1-10 秒);间隔越大包越小,AI 识别越粗
+  const [extractIntervalMode, setExtractIntervalMode] = useState<'1' | '2' | '3' | 'custom'>('1')
+  const [extractIntervalCustom, setExtractIntervalCustom] = useState<number>(5)
+  const effectiveExtractInterval = extractIntervalMode === 'custom'
+    ? Math.min(10, Math.max(1, Math.round(extractIntervalCustom || 1)))
+    : Number(extractIntervalMode)
+  // 节奏库页签开关
+  const [rhythmLibraryOpen, setRhythmLibraryOpen] = useState<boolean>(false)
+  // AI 包体积预估(纯计算):随项目与拼图/全量帧图选择实时变化
+  const packageEstimate = useMemo(
+    () => estimateAiPackageSize(project, aiPackageIncludeFullFrames),
+    [project, aiPackageIncludeFullFrames],
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -378,13 +397,23 @@ export default function App() {
 
     try {
       let sourceProject = project
-      if (!sourceProject.frames.length || sourceProject.frameInterval !== 1) {
-        setStatus('正在按 1 秒间隔抽帧，准备 AI 分析包...')
-        const rebuilt = await startExtractFrames(true, { ...sourceProject, frameInterval: 1 }, 1)
+      // 抽帧间隔跟随用户选择,不再强制重建为 1 秒;只有完全没有帧时才补抽
+      if (!sourceProject.frames.length) {
+        setStatus('还没有截图，先按当前抽帧间隔抽帧...')
+        const rebuilt = await startExtractFrames(true, sourceProject)
         if (!rebuilt) return
         sourceProject = rebuilt
       }
-      const saved = await exportAiAnalysisPackage(sourceProject, locale)
+      // 主流程默认放画面速览拼图(复用国内大模型那套拼图逻辑),ZIP 更小、AI 更容易读完;
+      // 勾选「全量帧图」才额外装 frames/ 目录
+      setStatus('正在生成画面速览拼图...')
+      const sheets = await buildContactSheets(sourceProject.frames.filter((frame) => isDataImage(frame.src)), sourceProject.duration)
+      const saved = await exportAiAnalysisPackage(sourceProject, locale, {
+        contactSheets: { blobs: sheets.sheets, tileIntervalSeconds: sheets.tileIntervalSeconds },
+        includeFullFrames: aiPackageIncludeFullFrames,
+        // 本地预分段参考切分附进 prompt.md,给 AI 一个可参考的粗切
+        preSegments: buildPreSegments(sourceProject.subtitles, sourceProject.duration),
+      })
       await announceAiPackageResult(saved, sourceProject.subtitles.length === 0)
     } catch (error) {
       setStatus(`生成 AI 分析包失败：${error instanceof Error ? error.message : String(error)}`)
@@ -405,8 +434,8 @@ export default function App() {
     try {
       let sourceProject = project
       if (!sourceProject.frames.length) {
-        setStatus('正在按 1 秒间隔抽帧，准备 AI 分析材料...')
-        const rebuilt = await startExtractFrames(true, { ...sourceProject, frameInterval: 1 }, 1)
+        setStatus('还没有截图，先按当前抽帧间隔抽帧...')
+        const rebuilt = await startExtractFrames(true, sourceProject)
         if (!rebuilt) return
         sourceProject = rebuilt
       }
@@ -445,8 +474,8 @@ export default function App() {
       let sheets: { blobs: Blob[]; info: { sheetCount: number; tileIntervalSeconds: number } } | undefined
       if (config.sendFrames) {
         if (!sourceProject.frames.length) {
-          setDirectAiStatus('正在按 1 秒间隔抽帧，准备画面拼图...')
-          const rebuilt = await startExtractFrames(true, { ...sourceProject, frameInterval: 1 }, 1)
+          setDirectAiStatus('还没有截图，先按当前抽帧间隔抽帧...')
+          const rebuilt = await startExtractFrames(true, sourceProject)
           if (!rebuilt) {
             setDirectAiStatus('抽帧未完成，已取消。')
             return
@@ -464,9 +493,17 @@ export default function App() {
         return
       }
 
-      setDirectAiStatus('已发送给 AI，分析中（全片分析通常要 1 到 5 分钟，请别关页面）...')
-      const messages = await buildDirectAiMessages(sourceProject, locale, sheets)
-      const resultText = await runDirectAiAnalysis(config, messages, locale, abort.signal)
+      setDirectAiStatus('已发送给 AI，分析中（全片分析通常要 1 到 5 分钟，长片会按 30 分钟分段发送，请别关页面）...')
+      // 长片按 30 分钟时间窗口分块多次调用,每段返回部分 segments,最后合并成 aiImport 可导入的 JSON
+      const windows = await buildDirectAiWindows(sourceProject, locale, sheets)
+      const onChunk = (progress: DirectAiChunkProgress) => {
+        setDirectAiStatus(
+          windows.length > 1
+            ? `已发送给 AI，分块分析中（第 ${progress.windowIndex + 1}/${progress.windowTotal} 段），请别关页面...`
+            : '已发送给 AI，分析中（全片分析通常要 1 到 5 分钟，请别关页面）...',
+        )
+      }
+      const resultText = await runDirectAiAnalysisChunked(config, sourceProject, windows, locale, abort.signal, onChunk)
 
       setAiImportText(resultText)
       setIsAiImportOpen(true)
@@ -583,6 +620,10 @@ export default function App() {
     updateStatus('开始抽帧...')
 
     try {
+      const extractOptions: ExtractOptions = { sceneDetection: useSceneDetection }
+      if (useSceneDetection) {
+        updateStatus('开始抽帧（场景检测模式：先用 ffmpeg 扫切点，失败会自动回退固定间隔）...')
+      }
       const result = await extractVideoFrames(
         videoFile,
         frameInterval,
@@ -593,6 +634,7 @@ export default function App() {
           updateStatus(`抽帧中：${progress.current}/${progress.total}`)
         },
         controller.signal,
+        extractOptions,
       )
       if (controller.signal.aborted || taskAbortRef.current !== controller) {
         throw new DOMException('已取消生成时间轴', 'AbortError')
@@ -910,7 +952,13 @@ export default function App() {
       }
     }
     try {
-      const saved = await exportAiAnalysisPackage(working, locale)
+      // 自动链路同样默认放拼图;拼图生成失败会让 exportAiAnalysisPackage 抛错走下方提示
+      const sheets = await buildContactSheets(working.frames.filter((frame) => isDataImage(frame.src)), working.duration)
+      const saved = await exportAiAnalysisPackage(working, locale, {
+        contactSheets: { blobs: sheets.sheets, tileIntervalSeconds: sheets.tileIntervalSeconds },
+        includeFullFrames: aiPackageIncludeFullFrames,
+        preSegments: buildPreSegments(working.subtitles, working.duration),
+      })
       await announceAiPackageResult(saved, working.subtitles.length === 0, subtitleMissNote)
     } catch (error) {
       setStatus(`自动生成 AI 分析包失败：${error instanceof Error ? error.message : String(error)}。可手动点“生成 AI 分析包”重试。`)
@@ -920,7 +968,7 @@ export default function App() {
   async function announceAiPackageResult(saved: 'saved' | 'downloaded', withoutSubtitles = false, extraNote = '') {
     const copied = await navigator.clipboard.writeText(buildAiChatMessage(locale)).then(() => true, () => false)
     const copyHint = copied
-      ? '发给 AI 的指令已复制到剪贴板：先粘贴指令，再上传 ZIP（AI 不会自动读包里的任务说明）。'
+      ? '✅ 已自动复制开场白指令到剪贴板：先粘贴指令，再上传 ZIP（AI 不会自动读包里的任务说明）。'
       : '上传 ZIP 时请附一句：“解压后严格按包内 prompt.md 分析，只返回 schema.json 结构的 JSON。”'
     const subtitleNote = withoutSubtitles ? `${extraNote}本片没有字幕，包里只有画面截图，AI 会纯靠画面分析（精度略降，之后导入字幕可重新生成）。` : ''
     setStatus(`${saved === 'saved' ? 'AI 分析包已保存。' : 'AI 分析包已生成，请在浏览器完成下载。'}${subtitleNote}${copyHint}完成后把 AI 返回的 JSON 导入回来。`)
@@ -1323,6 +1371,12 @@ export default function App() {
   async function handleAiResultFileImport(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
+    await ingestAiResultFile(file)
+    e.target.value = ''
+  }
+
+  // 点击选择和拖拽 JSON 到导入窗口共用同一入口
+  async function ingestAiResultFile(file: File) {
     try {
       const text = await file.text()
       if (!text.trim()) throw new Error('文件内容为空。')
@@ -1332,7 +1386,34 @@ export default function App() {
     } catch (error) {
       setStatus(`读取 AI 结果文件失败：${error instanceof Error ? error.message : String(error)}`)
     }
-    e.target.value = ''
+  }
+
+  // 本地预分段:不等 AI,先用字幕静默/密度启发式铺一条粗时间轴,confidence 0.2,AI 结果到了再覆盖
+  function handleApplyPreSegments() {
+    if (!project.sourceVideoName) {
+      setStatus('请先导入电影。')
+      return
+    }
+    if (!project.frames.length) {
+      setStatus('本地粗分段需要落在截图上，请先抽帧。')
+      return
+    }
+    if (project.segments.length && !window.confirm('本地粗分段会替换现有的全部分段（包括 AI 结果）。继续？')) {
+      return
+    }
+    const pre = buildPreSegments(project.subtitles, project.duration)
+    if (!pre.length) {
+      setStatus('没有可用的预分段信息（需要影片时长），请先导入电影。')
+      return
+    }
+    const segments = preSegmentsToProjectSegments(project, pre)
+    setProject({
+      ...project,
+      segments,
+      updatedAt: new Date().toISOString(),
+    })
+    void saveProjectToLibrary({ ...project, segments, updatedAt: new Date().toISOString() }).catch(() => {})
+    setStatus(`已铺 ${segments.length} 个本地粗分段（启发式预分段，confidence 0.2）。AI 结果导入后会覆盖它们。`)
   }
 
   function aiImportApplyStatus(mode: AiWriteMode, hasMacro: boolean, segmentCount: number): string {
@@ -1540,6 +1621,94 @@ export default function App() {
             onImportAiResult={() => aiResultInputRef.current?.click()}
             onExportMarkdown={handleExportMarkdown}
           />
+          {/* AI 素材选项:拼图/全量帧图二选一影响分析包体积;场景检测影响抽帧方式 */}
+          <div className="direct-ai-form ai-package-options">
+            <label className="direct-ai-checkbox">
+              <input
+                type="checkbox"
+                checked={aiPackageIncludeFullFrames}
+                disabled={isTaskRunning}
+                onChange={(event) => setAiPackageIncludeFullFrames(event.target.checked)}
+              />
+              <span>AI 分析包附带全量帧图（默认只放画面速览拼图，包更小、更容易上传）</span>
+            </label>
+            <label className="direct-ai-checkbox">
+              <input
+                type="checkbox"
+                checked={useSceneDetection}
+                disabled={isTaskRunning}
+                onChange={(event) => setUseSceneDetection(event.target.checked)}
+              />
+              <span>抽帧用场景检测（按镜头切点抽帧；需要本地完整版带 ffmpeg，失败自动回退固定间隔）</span>
+            </label>
+            <label className="direct-ai-checkbox">
+              <span>抽帧间隔：
+                <select
+                  value={extractIntervalMode}
+                  disabled={isTaskRunning}
+                  onChange={(event) => setExtractIntervalMode(event.target.value as '1' | '2' | '3' | 'custom')}
+                >
+                  <option value="1">1 秒</option>
+                  <option value="2">2 秒</option>
+                  <option value="3">3 秒</option>
+                  <option value="custom">自定义</option>
+                </select>
+                {extractIntervalMode === 'custom' ? (
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={extractIntervalCustom}
+                    disabled={isTaskRunning}
+                    onChange={(event) => setExtractIntervalCustom(Number(event.target.value))}
+                    style={{ width: 64 }}
+                  />
+                ) : null}
+              </span>
+            </label>
+            <button
+              type="button"
+              disabled={isTaskRunning || !hasVideo}
+              onClick={() => void startExtractFrames(true, project, effectiveExtractInterval)}
+            >
+              按此间隔重新抽帧
+            </button>
+            <span className="ai-import-note">间隔越大包越小，AI 识别越粗；改间隔后要重新抽帧才生效。</span>
+            <span className="ai-import-note">
+              预计 AI 包 ~{packageEstimate.imageCount} 张图 / ~
+              {(packageEstimate.bytes / (1024 * 1024)).toFixed(1)} MB
+              {aiPackageIncludeFullFrames ? '（含全量帧图）' : `（拼图 ${packageEstimate.sheetCount} 张）`}
+            </span>
+            {packageEstimate.bytes > AI_PACKAGE_SIZE_WARN_BYTES ? (
+              <>
+                <strong className="ai-import-warn-inline">
+                  ⚠️ 预计包超过 80 MB，部分网页版 AI 上传会失败。建议改用拼图模式，或加大抽帧间隔后重新抽帧。
+                </strong>
+                {aiPackageIncludeFullFrames ? (
+                  <button type="button" onClick={() => setAiPackageIncludeFullFrames(false)}>
+                    一键切换到拼图模式
+                  </button>
+                ) : null}
+                {effectiveExtractInterval < 3 ? (
+                  <button type="button" onClick={() => setExtractIntervalMode('3')}>
+                    改用 3 秒间隔
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+            <button
+              type="button"
+              disabled={isTaskRunning || !hasVideo}
+              onClick={handleApplyPreSegments}
+            >
+              直接用本地粗分段先建时间轴
+            </button>
+            <span className="ai-import-note">本地预分段按字幕静默和密度粗切 8-20 段（confidence 0.2），AI 结果导入后会覆盖。零网络、离线可用。</span>
+            <button type="button" onClick={() => setRhythmLibraryOpen(true)}>
+              打开节奏库
+            </button>
+            <span className="ai-import-note">节奏库：对比多部片的节奏画像，导出节奏模板给剪映用。</span>
+          </div>
           <FrameTimeline
             hasVideo={hasVideo}
             duration={project.duration}
@@ -1682,9 +1851,20 @@ export default function App() {
         />
       ) : null}
 
+      {rhythmLibraryOpen ? <RhythmLibraryPanel onClose={() => setRhythmLibraryOpen(false)} /> : null}
+
       {isAiImportOpen ? (
         <section className="markdown-preview">
-          <div className="markdown-preview-panel ai-import-panel">
+          <div
+            className="markdown-preview-panel ai-import-panel"
+            // 支持 JSON 文件直接拖进这个窗口:读取后走和文件选择相同的入口
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={(event) => {
+              event.preventDefault()
+              const file = event.dataTransfer.files?.[0]
+              if (file) void ingestAiResultFile(file)
+            }}
+          >
             <div className="markdown-preview-header">
               <strong>导入 AI 分析结果</strong>
               <div>
@@ -1704,7 +1884,7 @@ export default function App() {
                 }}>取消</button>
               </div>
             </div>
-            <p className="ai-import-note">选择 AI 返回的 JSON 文件后，点击“应用结果”生成剧情时间轴和结构树。粘贴框只是备用入口。</p>
+            <p className="ai-import-note">选择 AI 返回的 JSON 文件后，点击“应用结果”生成剧情时间轴和结构树。也可以把 JSON 文件直接拖进这个窗口，或把内容粘贴到下面的框里。</p>
             {aiImportPreview ? (
               <div className={`ai-import-preview ${aiImportPreview.error || aiImportPreview.value?.needsTimeline ? 'warn' : 'ready'}`}>
                 {aiImportPreview.error ? (
@@ -1722,10 +1902,17 @@ export default function App() {
                     <>
                       <span>{aiImportPreview.value.hasMacroAnalysis ? '包含全片分析' : '不含全片分析'}</span>
                       <span>{aiImportPreview.value.segmentCount ? `包含 ${aiImportPreview.value.segmentCount} 个分段` : '不含分段'}</span>
-                      {aiImportPreview.value.unknownTypeCount ? (
-                        <strong>{`${aiImportPreview.value.unknownTypeCount} 个分段的 type 无法识别，将按「推进」导入。常见原因是 AI 把类型翻译成了别的写法，可让 AI 按任务说明里列出的值重出。`}</strong>
+                      {(aiImportPreview.value.unknownTypeCount || aiImportPreview.value.incompleteSegmentCount || aiImportPreview.value.needsTimeline) ? (
+                        <div className="ai-import-warnings">
+                          {aiImportPreview.value.unknownTypeCount ? (
+                            <strong>⚠️ {`${aiImportPreview.value.unknownTypeCount} 个分段的 type 无法识别，将按「推进」导入。常见原因是 AI 把类型翻译成了别的写法，可让 AI 按任务说明里列出的值重出。`}</strong>
+                          ) : null}
+                          {aiImportPreview.value.incompleteSegmentCount ? (
+                            <strong>⚠️ {`${aiImportPreview.value.incompleteSegmentCount} 个分段缺少起止时间，导入后不会出现在时间轴上。可让 AI 补全每个分段的 startTime/endTime 后重出。`}</strong>
+                          ) : null}
+                          {aiImportPreview.value.needsTimeline ? <strong>⚠️ 需要先导入电影并完成抽帧，才能应用分段。</strong> : null}
+                        </div>
                       ) : null}
-                      {aiImportPreview.value.needsTimeline ? <strong>需要先导入电影并完成抽帧，才能应用分段。</strong> : null}
                     </>
                   )
                 ) : null}

@@ -6,8 +6,9 @@ const source = readFileSync(new URL('../../src/App.tsx', import.meta.url), 'utf8
 
 test('App passes the active locale to every locale-aware export and import boundary', () => {
   assert.match(source, /const \{ locale, t \} = useI18n\(\)/)
-  assert.match(source, /exportAiAnalysisPackage\(sourceProject, locale\)/)
-  assert.match(source, /exportAiAnalysisPackage\(working, locale\)/)
+  // 允许携带可选的包选项参数(拼图/全量帧图),但 locale 必须仍是第二个实参
+  assert.match(source, /exportAiAnalysisPackage\(sourceProject, locale\b/)
+  assert.match(source, /exportAiAnalysisPackage\(working, locale\b/)
   assert.match(source, /exportProjectPackage\(project, locale\)/)
   assert.match(source, /importProjectPackage\(file, locale\)/)
   assert.match(source, /exportMarkdown\(project, locale\)/)

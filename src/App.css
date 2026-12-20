@@ -2922,6 +2922,24 @@ textarea {
   background: #fff3e8;
 }
 
+/* 导入预览里的醒目警告块:每条警告独立成行,左侧粗边框强调 */
+.ai-import-warnings {
+  display: flex;
+  gap: 6px;
+  flex-direction: column;
+  width: 100%;
+}
+
+.ai-import-warnings strong {
+  display: block;
+  padding: 8px 12px;
+  border-left: 4px solid #d97706;
+  border-radius: 6px;
+  background: #fff3e8;
+  color: #9a3412;
+  line-height: 1.5;
+}
+
 .ai-import-textarea {
   display: block;
   width: 100%;
@@ -3450,4 +3468,59 @@ textarea {
 .workflow-bar-main:hover .workflow-bar-expand {
   color: #2d6cdf;
   border-color: #2d6cdf;
+}
+
+/* 节奏库面板:多片节奏画像对比表 */
+.rhythm-panel {
+  grid-template-rows: auto auto auto minmax(0, 1fr);
+  overflow: auto;
+}
+
+.rhythm-table-wrap {
+  overflow: auto;
+  padding: 0 14px 14px;
+}
+
+.rhythm-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.rhythm-table th,
+.rhythm-table td {
+  padding: 6px 10px;
+  border: 1px solid #d9dde3;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.rhythm-table th {
+  background: #f1f5f9;
+  position: sticky;
+  top: 0;
+}
+
+.rhythm-saved {
+  padding: 10px 14px 14px;
+  border-top: 1px solid #d9dde3;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rhythm-saved ul {
+  margin: 0;
+  padding: 0 0 0 2px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rhythm-saved li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
 }

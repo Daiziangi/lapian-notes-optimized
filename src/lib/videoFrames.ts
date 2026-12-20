@@ -19,11 +19,41 @@ const minFramesPerWorker = 40
 const blackProbeFrames = 30
 const blackLumaThreshold = 2
 
+export interface ExtractOptions {
+  // 场景检测模式:优先调 dev server 的 /api/scene-detect 拿 ffmpeg 扫出的切点,
+  // 在每个切点及其后 1 秒各抽一帧;接口不可用/没有切点时回退固定间隔抽帧
+  sceneDetection?: boolean
+}
+
+// 向 dev server 要场景切点。任何失败(在线试用版没有该接口、ffmpeg 缺失、网络断开)
+// 都返回 null,由调用方回退固定间隔抽帧,不把打包流程打断。
+export async function detectSceneCuts(source: File | string, signal?: AbortSignal): Promise<number[] | null> {
+  try {
+    const isRemoteUrl = typeof source === 'string'
+    const filename = isRemoteUrl ? 'video' : source.name
+    const size = isRemoteUrl ? '0' : String(source.size)
+    const response = await fetch(`/api/scene-detect?filename=${encodeURIComponent(filename)}&size=${encodeURIComponent(size)}`, {
+      method: 'POST',
+      body: isRemoteUrl ? await fetch(source).then((res) => res.blob()) : source,
+      signal,
+    })
+    if (!response.ok) return null
+    const data = JSON.parse(await response.text()) as { cuts?: unknown }
+    if (!Array.isArray(data.cuts)) return null
+    const cuts = data.cuts.filter((item): item is number => typeof item === 'number' && Number.isFinite(item))
+    return cuts.length ? cuts : null
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
+    return null
+  }
+}
+
 export async function extractVideoFrames(
   source: File | string,
   interval: number,
   onProgress?: (progress: ExtractProgress) => void,
   signal?: AbortSignal,
+  options?: ExtractOptions,
 ): Promise<{ duration: number; frames: Frame[] }> {
   const isRemoteUrl = typeof source === 'string'
   const videoUrl = isRemoteUrl ? source : URL.createObjectURL(source)
@@ -45,7 +75,14 @@ export async function extractVideoFrames(
     const width = Math.min(probe.videoWidth || 320, 320)
     const height = Math.round(width / ((probe.videoWidth || 16) / (probe.videoHeight || 9)))
 
-    const times = buildSampleTimes(duration, interval)
+    // 场景检测模式:先尝试拿切点,拿不到就原样走固定间隔
+    let times: number[]
+    if (options?.sceneDetection) {
+      const cuts = await detectSceneCuts(source, internal.signal)
+      times = cuts ? buildSceneSampleTimes(cuts, duration) : buildSampleTimes(duration, interval)
+    } else {
+      times = buildSampleTimes(duration, interval)
+    }
     const workerCount = Math.min(maxWorkers, Math.max(1, Math.floor(times.length / minFramesPerWorker)))
     while (videos.length < workerCount) {
       videos.push(await createSeekableVideo(videoUrl, internal.signal))
@@ -188,6 +225,23 @@ function buildSampleTimes(duration: number, interval: number): number[] {
   }
   if (times.length === 0 || times.at(-1)! < duration - 0.5) {
     times.push(duration)
+  }
+  return times
+}
+
+// 场景检测采样点:每个切点抽一帧、再抽切点后 1 秒一帧(切点瞬间常是转场黑帧,
+// 后 1 秒才是新场景的稳定画面),0 秒补一帧兜底,按 0.05 秒去重
+function buildSceneSampleTimes(cuts: number[], duration: number): number[] {
+  const raw: number[] = [0, ...cuts]
+  for (const cut of cuts) {
+    raw.push(cut + 1)
+  }
+  const sorted = raw
+    .filter((time) => time >= 0 && time <= duration)
+    .sort((a, b) => a - b)
+  const times: number[] = []
+  for (const time of sorted) {
+    if (!times.length || time - times[times.length - 1] >= 0.05) times.push(time)
   }
   return times
 }

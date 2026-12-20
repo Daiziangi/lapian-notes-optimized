@@ -6,6 +6,8 @@ import { compactProjectForPersistence, normalizeLoadedProject } from './project'
 import { exportMarkdown } from './markdown'
 import { frameFileName, imageMimeFromFileName, possibleFrameFileNames } from './frameFileName'
 import { secondsToTimecode } from './timecode'
+import { buildPreSegmentReferenceText } from './preSegment'
+import type { PreSegment } from './preSegment'
 
 interface ZipEntry {
   path: string
@@ -65,13 +67,64 @@ export function buildAiChatMessage(locale: Locale = 'zh-CN'): string {
   return translateText('解压这个 ZIP，严格按照包内 prompt.md 的要求分析这部电影，参考 frames/ 截图和 subtitles.srt，最终只输出符合 schema.json 结构的 JSON 文件给我下载，不要输出 JSON 之外的内容。', locale)
 }
 
-export async function exportAiAnalysisPackage(project: Project, locale: Locale = 'zh-CN'): Promise<FileSaveResult> {
+// AI 分析包选项:contactSheets 传入时 ZIP 放画面速览拼图(每格带时间码)代替全量帧图,
+// includeFullFrames 为 true 时才额外装 frames/ 目录。两个都不传 = 旧行为(全量帧图)。
+export interface AiAnalysisPackageOptions {
+  contactSheets?: { blobs: Blob[]; tileIntervalSeconds: number }
+  includeFullFrames?: boolean
+  // 本地预分段参考切分,附到 prompt.md 末尾
+  preSegments?: PreSegment[]
+}
+
+// AI 包体积预估(纯计算,不发请求):帧图按经验 25-40KB/帧取中值 32KB,
+// 拼图按约 200KB/张;拼图张数复用 buildContactSheets 的切分规则估算
+const ESTIMATED_FRAME_JPEG_BYTES = 32 * 1024
+const ESTIMATED_SHEET_JPEG_BYTES = 200 * 1024
+const SHEET_TILES_PER_SHEET = 24
+const SHEET_MAX_TILES = 360
+const SHEET_MIN_TILE_INTERVAL_SECONDS = 5
+// 全量帧图模式下超过这个体积就建议切拼图/加大间隔
+export const AI_PACKAGE_SIZE_WARN_BYTES = 80 * 1024 * 1024
+
+export interface AiPackageSizeEstimate {
+  imageCount: number
+  sheetCount: number
+  bytes: number
+}
+
+export function estimateSheetCount(duration: number): number {
+  const totalSpan = Math.max(duration, 1)
+  const tileIntervalSeconds = Math.max(SHEET_MIN_TILE_INTERVAL_SECONDS, Math.ceil(totalSpan / SHEET_MAX_TILES))
+  const tiles = Math.ceil(totalSpan / tileIntervalSeconds)
+  return Math.max(1, Math.ceil(tiles / SHEET_TILES_PER_SHEET))
+}
+
+export function estimateAiPackageSize(project: Project, includeFullFrames: boolean): AiPackageSizeEstimate {
+  const frameCount = project.frames.filter((frame) => isDataImage(frame.src)).length
+  const sheetCount = estimateSheetCount(project.duration)
+  const bytes = (includeFullFrames ? frameCount * ESTIMATED_FRAME_JPEG_BYTES : 0) + sheetCount * ESTIMATED_SHEET_JPEG_BYTES
+  return {
+    imageCount: includeFullFrames ? frameCount : sheetCount,
+    sheetCount,
+    bytes,
+  }
+}
+
+export async function exportAiAnalysisPackage(
+  project: Project,
+  locale: Locale = 'zh-CN',
+  options?: AiAnalysisPackageOptions,
+): Promise<FileSaveResult> {
   const exportableFrames = project.frames.filter((frame) => isDataImage(frame.src))
   if (!exportableFrames.length) throw new Error(translateText('没有可导出的抽帧图片，请先导入电影并完成抽帧。', locale))
+  const sheets = options?.contactSheets
+  const includeFullFrames = options?.includeFullFrames === true || !sheets
+  const sheetInfo = sheets ? { sheetCount: sheets.blobs.length, tileIntervalSeconds: sheets.tileIntervalSeconds } : undefined
   const exportedAt = new Date().toISOString()
   const entries: ZipEntry[] = [
-    createTextEntry('README.md', buildAiReadme(project, locale)),
-    createTextEntry('prompt.md', buildAiPrompt(project, locale)),
+    createTextEntry('README.md', buildAiReadme(project, locale, sheetInfo, includeFullFrames)),
+    // 拼图模式和免压缩包模式共用同一套 looseSheets prompt 分支:AI 按"速览拼图+字幕"分析
+    createTextEntry('prompt.md', buildAiPrompt(project, locale, sheetInfo, false, options?.preSegments)),
     createTextEntry('schema.json', JSON.stringify(buildAiSchema(), null, 2)),
     createTextEntry('project.json', JSON.stringify(buildAiProjectMeta(project, exportableFrames.length, exportedAt), null, 2)),
     ...(project.subtitles.length
@@ -80,9 +133,21 @@ export async function exportAiAnalysisPackage(project: Project, locale: Locale =
           createTextEntry('subtitles.srt', buildSrt(project)),
         ]
       : []),
-    ...(await Promise.all(
-      exportableFrames.map(async (frame) => createBinaryEntry('frames/' + frameFileName(frame), await dataUrlToBytes(frame.src))),
-    )),
+    ...(sheets
+      ? await Promise.all(
+          sheets.blobs.map(async (blob, index) =>
+            createBinaryEntry(
+              `sheets/${translateText('画面速览', locale)}-${String(index + 1).padStart(2, '0')}.jpg`,
+              new Uint8Array(await blob.arrayBuffer()),
+            ),
+          ),
+        )
+      : []),
+    ...(includeFullFrames
+      ? await Promise.all(
+          exportableFrames.map(async (frame) => createBinaryEntry('frames/' + frameFileName(frame), await dataUrlToBytes(frame.src))),
+        )
+      : []),
   ]
 
   const fallbackName = translateText(DEFAULT_PROJECT_NAME, locale)
@@ -251,21 +316,34 @@ function createTextEntry(path: string, content: string): ZipEntry {
   return createBinaryEntry(path, textEncoder.encode(content))
 }
 
-function buildAiReadme(project: Project, locale: Locale = 'zh-CN'): string {
+function buildAiReadme(
+  project: Project,
+  locale: Locale = 'zh-CN',
+  sheetInfo?: LooseSheetInfo,
+  includeFullFrames = true,
+): string {
   const localizer = createGeneratedTextLocalizer(locale)
   const protectedProject = protectProjectAuthoredText(project, localizer.protect)
   const packageLabel = translateText('AI分析包', locale)
-  return localizer.localize(buildAiReadmeSource(protectedProject, packageLabel))
+  return localizer.localize(buildAiReadmeSource(protectedProject, packageLabel, sheetInfo, includeFullFrames))
 }
 
-function buildAiReadmeSource(project: Project, packageLabel: string): string {
+function buildAiReadmeSource(
+  project: Project,
+  packageLabel: string,
+  sheetInfo?: LooseSheetInfo,
+  includeFullFrames = true,
+): string {
   return [
     '# ' + (project.projectTitle || project.filmTitle || DEFAULT_PROJECT_NAME) + ' ' + packageLabel,
     '',
     '这个压缩包用于交给 AI 分析电影结构。',
     '',
     '## 包内文件',
-    '- frames/：按时间顺序抽出的电影截图，文件名包含时间码。',
+    sheetInfo
+      ? `- sheets/：${sheetInfo.sheetCount} 张画面速览拼图，每张由多格电影截图按时间顺序拼成，每格左上角标着这格画面的时间码，截图间隔约 ${sheetInfo.tileIntervalSeconds} 秒。`
+      : '',
+    includeFullFrames ? '- frames/：按时间顺序抽出的电影截图，文件名包含时间码。' : '',
     project.subtitles.length ? '- subtitles.srt：字幕文本。' : '',
     project.subtitles.length ? '- subtitles.json：结构化字幕。' : '',
     '- project.json：影片元数据和帧时间。',
@@ -289,13 +367,14 @@ export function buildAiPrompt(
   locale: Locale = 'zh-CN',
   looseSheets?: LooseSheetInfo,
   direct = false,
+  preSegments?: PreSegment[],
 ): string {
   const localizer = createGeneratedTextLocalizer(locale)
   const protectedProject = protectProjectAuthoredText(project, localizer.protect)
-  return localizer.localize(buildAiPromptSource(protectedProject, looseSheets, direct))
+  return localizer.localize(buildAiPromptSource(protectedProject, looseSheets, direct, preSegments))
 }
 
-function buildAiPromptSource(project: Project, looseSheets?: LooseSheetInfo, direct = false): string {
+function buildAiPromptSource(project: Project, looseSheets?: LooseSheetInfo, direct = false, preSegments?: PreSegment[]): string {
   return [
     direct
       ? (looseSheets
@@ -385,6 +464,8 @@ function buildAiPromptSource(project: Project, looseSheets?: LooseSheetInfo, dir
         ? []
         : [`抽帧间隔：${project.frameInterval} 秒`, `帧数量：${project.frames.length}`]),
     `字幕数量：${project.subtitles.length}`,
+    // 本地预分段结果:给 AI 一个可参考的粗切,明确注明仅供参考可自由调整
+    ...(preSegments?.length ? [buildPreSegmentReferenceText(preSegments)] : []),
     // 免压缩包模式和直连模式没有独立的 schema.json,结构示例直接附在任务说明末尾
     ...(looseSheets || direct
       ? ['', '返回 JSON 的结构示例（严格按这个结构，字段要求写在示例值里）：', JSON.stringify(buildAiSchema(), null, 2)]

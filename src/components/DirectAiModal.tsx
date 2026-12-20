@@ -57,7 +57,7 @@ export function DirectAiModal(props: DirectAiModalProps) {
           </div>
         </div>
         <p className="ai-import-note">
-          填一次你自己的 AI key，点「开始分析」自动完成全片分析，不用再打包上传。key 只存在这台电脑的浏览器里，不会上传到任何服务器。
+          填一次你自己的 AI key，点「开始分析」自动完成全片分析，不用再打包上传。key 默认只保存在本次会话里（关闭标签页即清空），不会上传到任何服务器。
         </p>
         <div className="direct-ai-form">
           <label>
@@ -103,6 +103,15 @@ export function DirectAiModal(props: DirectAiModalProps) {
               data-i18n-ignore
               onChange={(event) => setConfig((prev) => ({ ...prev, apiKey: event.target.value }))}
             />
+          </label>
+          <label className="direct-ai-checkbox">
+            <input
+              type="checkbox"
+              checked={config.rememberKey === true}
+              disabled={props.running}
+              onChange={(event) => setConfig((prev) => ({ ...prev, rememberKey: event.target.checked }))}
+            />
+            <span>在这台电脑上记住 key（勾选后保存在浏览器 localStorage，不勾则只保存在本次会话，关闭标签页即清空）</span>
           </label>
           <label className="direct-ai-checkbox">
             <input

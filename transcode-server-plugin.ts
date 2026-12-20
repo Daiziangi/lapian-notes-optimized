@@ -15,6 +15,9 @@ import { createHash } from 'node:crypto'
 // POST /api/transcode/subtitle?filename=..&size=..  body=文件流 → { subtitleContent? }
 //   只提字幕不转码:浏览器能直接播的 MP4 不走转码,但 mov_text 内嵌字幕轨浏览器读不出,
 //   由这里用 ffmpeg 秒级提取;有无字幕都按"文件名+大小"缓存,同文件重选不再上传
+// POST /api/scene-detect?filename=..&size=..&scene=0.3  body=文件流 → { cuts: number[] }
+//   场景检测:ffmpeg select='gt(scene,阈值)' + showinfo 扫全片切点,返回切点秒数列表。
+//   结果同样按"文件名+大小"缓存;ffmpeg 不可用或扫描失败返回 { cuts: [] },前端据此回退固定间隔抽帧
 
 interface TranscodeJob {
   id: string
@@ -52,8 +55,112 @@ export function transcodeServerPlugin(): Plugin {
           res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
         }
       })
+      server.middlewares.use('/api/scene-detect', (req, res) => {
+        const url = new URL(req.url ?? '/', 'http://localhost')
+        try {
+          if (req.method === 'POST') {
+            handleSceneDetect(req, res, url)
+          } else {
+            res.statusCode = 404
+            res.end()
+          }
+        } catch (error) {
+          res.statusCode = 500
+          res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+        }
+      })
+
     },
   }
+}
+
+// 场景检测:同步接口风格,扫描完才响应;扫描是读盘+解码,几分钟的片子通常几秒到几十秒
+function handleSceneDetect(req: IncomingMessage, res: ServerResponse, url: URL) {
+  const filename = url.searchParams.get('filename') ?? 'video'
+  const size = url.searchParams.get('size') ?? '0'
+  // 阈值 0~1,越高切点越少;0.3 是 ffmpeg 文档推荐的经验值,过滤掉淡入淡出和轻微运镜
+  const threshold = Math.min(0.95, Math.max(0.05, Number(url.searchParams.get('scene')) || 0.3))
+  const id = createHash('md5').update(`${filename}|${size}|scene|${threshold}`).digest('hex').slice(0, 16)
+  mkdirSync(workRoot, { recursive: true })
+  const cachePath = join(workRoot, `${id}-scenes.json`)
+  // 失败结论也缓存,不然 ffmpeg 环境缺失时同一部片每次都白传一遍
+  const missPath = join(workRoot, `${id}-scenes.none`)
+  if (existsSync(cachePath) && statSync(cachePath).size > 0) {
+    respondJson(res, JSON.parse(readFileSync(cachePath, 'utf-8')))
+    return
+  }
+  if (existsSync(missPath)) {
+    respondJson(res, { cuts: [] })
+    return
+  }
+
+  const extension = (filename.match(/\.[a-z0-9]{2,5}$/i)?.[0] ?? '.bin').toLowerCase()
+  const inputPath = join(workRoot, `${id}-scene-input${extension}`)
+  const sink = createWriteStream(inputPath)
+  req.pipe(sink)
+  const fail = (message: string) => {
+    rmSync(inputPath, { force: true })
+    if (!res.writableEnded) {
+      res.statusCode = 500
+      res.end(JSON.stringify({ error: message }))
+    }
+  }
+  req.on('error', (error) => fail(`上传中断：${error.message}`))
+  sink.on('error', (error) => fail(`写入临时文件失败：${error.message}`))
+  sink.on('finish', () => {
+    void (async () => {
+      try {
+        const cuts = await detectSceneCuts(inputPath, threshold)
+        // 切点异常多(阈值过低或 mv 剪辑类片源)对前端没意义,截断到合理规模
+        const limited = cuts.length > 2000 ? cuts.slice(0, 2000) : cuts
+        if (limited.length) {
+          writeFileSync(cachePath, JSON.stringify({ cuts: limited }))
+          respondJson(res, { cuts: limited })
+        } else {
+          writeFileSync(missPath, '')
+          respondJson(res, { cuts: [] })
+        }
+      } catch {
+        // ffmpeg 不可用/扫描失败:回空列表,前端回退固定间隔抽帧
+        writeFileSync(missPath, '')
+        respondJson(res, { cuts: [] })
+      } finally {
+        rmSync(inputPath, { force: true })
+      }
+    })()
+  })
+}
+
+// select 过滤器把命中切点的帧交给 showinfo,showinfo 在 stderr 打印每帧元数据,
+// 从 pts_time: 提取切点秒数;扫描不产出文件,输出丢到 -f null
+function detectSceneCuts(inputPath: string, threshold: number): Promise<number[]> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'ffmpeg',
+      [
+        '-y', '-v', 'info',
+        '-i', inputPath,
+        '-vf', `select='gt(scene,${threshold})',showinfo`,
+        '-an',
+        '-f', 'null',
+        '-',
+      ],
+      { windowsHide: true, timeout: 600000, maxBuffer: 64 * 1024 * 1024 },
+      (error, _stdout, stderr) => {
+        if (error) {
+          reject(error)
+          return
+        }
+        const cuts: number[] = []
+        for (const match of String(stderr).matchAll(/pts_time:([0-9]+(?:\.[0-9]+)?)/g)) {
+          const time = Number(match[1])
+          if (Number.isFinite(time)) cuts.push(time)
+        }
+        cuts.sort((a, b) => a - b)
+        resolve(cuts)
+      },
+    )
+  })
 }
 
 function handleStart(req: IncomingMessage, res: ServerResponse, url: URL) {

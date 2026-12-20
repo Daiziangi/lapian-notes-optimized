@@ -1,4 +1,4 @@
-﻿import type { AudienceCurvePoint, AudienceCurvePointImportance, AudienceEmotionType, AudienceRhythmRole, MacroAnalysis, NarrativeOrder, Project, Segment, SegmentType, StoryLine } from '../types'
+import type { AudienceCurvePoint, AudienceCurvePointImportance, AudienceEmotionType, AudienceRhythmRole, MacroAnalysis, NarrativeOrder, Project, Segment, SegmentType, StoryLine } from '../types'
 import { narrativeOrders, segmentTypes } from '../types'
 import { type AiTimeValue, clampTime, parseAiTime } from './aiTime'
 import { segmentColors } from './project'
@@ -49,6 +49,8 @@ export interface AiImportPreview {
   needsTimeline: boolean
   // type 既不是中文枚举也映射不回英文同义词的分段数,预览里提示而不是静默吃掉
   unknownTypeCount?: number
+  // 缺起止时间的分段数:导入后落不到时间轴上,预览里单独数出来醒目提醒
+  incompleteSegmentCount?: number
   deepDive?: { title?: string; startTime?: number; endTime?: number; blockCount: number }
 }
 
@@ -60,6 +62,7 @@ export function previewAiAnalysisImport(project: Project, text: string): AiImpor
       segmentCount: parsed.length,
       needsTimeline: parsed.length > 0 && !project.frames.length,
       unknownTypeCount: countUnknownSegmentTypes(parsed as ImportedSegment[]),
+      incompleteSegmentCount: countIncompleteSegments(parsed as ImportedSegment[]),
     }
   }
   if (!isRecord(parsed)) throw new Error('没有识别到可解析的 AI JSON。')
@@ -72,6 +75,7 @@ export function previewAiAnalysisImport(project: Project, text: string): AiImpor
       segmentCount: segments.length,
       needsTimeline: segments.length > 0 && !project.frames.length,
       unknownTypeCount: countUnknownSegmentTypes(segments),
+      incompleteSegmentCount: countIncompleteSegments(segments),
       deepDive: deepDive
         ? {
             title: deepDive.patch.title,
@@ -477,6 +481,15 @@ function countUnknownSegmentTypes(segments: ImportedSegment[]): number {
     // 没给 type 是另一回事(走默认值),只统计给了但认不出的
     if (typeof value !== 'string' || !value.trim()) return false
     return !segmentTypes.includes(value as SegmentType) && !englishSegmentTypes[normalizeEnumKey(value)]
+  }).length
+}
+
+// 缺起止时间的分段导入后无法落到时间轴,单独数出来让预览提前警告
+function countIncompleteSegments(segments: ImportedSegment[]): number {
+  return segments.filter((segment) => {
+    const start = segment.startTime ?? segment.start
+    const end = segment.endTime ?? segment.end
+    return start === undefined || end === undefined
   }).length
 }
 
