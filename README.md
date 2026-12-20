@@ -9,6 +9,30 @@
 
 **🚀 [在线试用（无需安装）→](https://bkingfilm.github.io/lapian-notes/)** 浏览器直接打开就能用：导入 MP4 抽帧、写笔记、生成 AI 分析包全流程可用。在线版没有本地转码和自动搜字幕（这两项需要下载完整版），其余功能一致，数据同样只存在你自己的浏览器里。
 
+---
+
+## ✨ 关于本仓库：优化版（Lapian Notes Optimized）
+
+这是 [BK（@bkingfilm）](https://github.com/bkingfilm) 开源的 [lapian-notes](https://github.com/bkingfilm/lapian-notes)（MIT 协议）的**个人增强版**。原版的所有功能与使用方式见下方原文档，本仓库在其基础上做了 10 项实用性改造：
+
+| 改造 | 说明 |
+|---|---|
+| 🎬 场景检测抽帧 | 在固定间隔之外，新增按画面变化自动定切点的抽帧模式 |
+| 🧩 拼图优先分析包 | AI 分析包默认把截图拼成大图，省 token、传得快 |
+| ⚡ AI 直连分块 | 支持在应用内直接调用 AI 接口，大包自动分块发送 |
+| 🔑 key 会话内保存 | API key 只存浏览器会话，不落盘不上传 |
+| 🎚️ 间隔自定义 + 包大小预估 | 抽帧间隔随意调，发包前先看体积 |
+| ✂️ 本地预分段 | 零网络的粗分段兜底，没 AI 也能先出结构 |
+| 📊 节奏库 | 多部影片的节奏曲线对比与模板沉淀 |
+
+完整改动清单见 [CHANGES-OPTIMIZED.md](CHANGES-OPTIMIZED.md)。在线 demo（优化版）：**[daiziangi.github.io/lapian-notes-optimized](https://daiziangi.github.io/lapian-notes-optimized/)**
+
+> 本仓库与上游相互独立，遇到原版功能问题请先在上游 [Issue](https://github.com/bkingfilm/lapian-notes/issues) 搜索；优化版自身的问题欢迎在本仓库提 Issue。
+
+**优化与维护**：戴子昂（[Daiziangi](https://github.com/Daiziangi)）· 公众号「**子昂想要生活**」
+
+---
+
 把一部电影变成一份可编辑的拉片笔记：本地抽帧、自动配字幕、一键生成 AI 分析包，把 AI 返回的结果导回来，得到剧情泳道时间轴、结构树和观众情绪曲线。
 
 为想系统学习电影叙事的创作者设计。全程本地运行，影片和笔记数据不上传任何服务器。
